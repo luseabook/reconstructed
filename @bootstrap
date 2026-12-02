@@ -1,0 +1,668 @@
+-- @bootstrap (reconstructed from LuaJIT bytecode, stripped, GC64)
+-- Original: Slotbound-iOS/@bootstrap (no extension)
+-- Protected-package bootstrap: receives (nativeStore, exePath, secondPath) as
+-- varargs, validates the platform / native store / executable paths, checks the
+-- native SbLuck ABI, then installs love.boot. When love.boot runs it hijacks
+-- love.filesystem so that project files are served from the native protected
+-- store (verified against release.flag) instead of the plain game package.
+
+local store, exePath, secondPath = ...
+
+local function fail(message)
+	error("SlotBound could not start its protected game package. " .. "Please reinstall an official copy. (" .. message .. ")", 0)
+end
+
+local isWindows = jit and jit.os == "Windows" and jit.arch == "x64"
+local isMac = jit and jit.os == "OSX" and (jit.arch == "arm64" or jit.arch == "x64")
+
+if not isWindows and not isMac then
+	fail("Windows x64 or macOS is required")
+end
+
+if type(package) ~= "table" or type(package.loaded) ~= "table" or type(package.preload) ~= "table" then
+	fail("Lua module loading is unavailable")
+end
+
+local function isProjectModuleName(name)
+	return type(name) == "string" and (name == "src" or name == "main" or name == "conf" or name:match("^src[./\\]") or name:match("^main[./\\]") or name:match("^conf[./\\]"))
+end
+
+for _, registry in ipairs({ package.loaded, package.preload }) do
+	for moduleName in pairs(registry) do
+		if isProjectModuleName(moduleName) then
+			fail("project module loaded before authentication")
+		end
+	end
+end
+
+if type(store) ~= "table" then
+	fail("invalid native protected store")
+end
+
+for _, operation in ipairs({ "read", "load", "info", "list", "verify" }) do
+	if type(store[operation]) ~= "function" then
+		fail("missing native store operation: " .. operation)
+	end
+end
+
+local storeRead = store.read
+local storeLoad = store.load
+local storeInfo = store.info
+local storeList = store.list
+local storeVerify = store.verify
+store = nil
+
+if type(exePath) ~= "string" or type(secondPath) ~= "string" then
+	fail("invalid native executable path")
+end
+
+for _, path in ipairs({ exePath, secondPath }) do
+	if type(path) ~= "string" or path == "" or path:find("\000", 1, true) then
+		fail("invalid native executable path")
+	end
+
+	if isWindows then
+		if not path:match("^%a:[/\\]") and not path:match("^[/\\][/\\]") then
+			fail("invalid native executable path")
+		end
+	end
+
+	if isMac then
+		if not path:match("^/[^/]") or path:find("\\", 1, true) then
+			fail("invalid native executable path")
+		end
+	end
+end
+
+package.cpath = ""
+package.path = ""
+
+local ffi = require("ffi")
+ffi.cdef(" unsigned int SbLuckAbi(unsigned int pitySize); ")
+
+if not pcall(function ()
+	assert(ffi.C.SbLuckAbi(32) == 1)
+end) then
+	fail("native slot rule ABI is unavailable")
+end
+
+local love = require("love")
+love._exe = true
+
+arg = {
+	[-1] = "embedded boot.lua",
+	[-2] = exePath
+}
+
+local engineBoot = require("love.boot")
+
+if type(engineBoot) ~= "function" then
+	fail("official engine bootstrap is unavailable")
+end
+
+local preloadSnapshot = {}
+
+for name, loader in pairs(package.preload) do
+	preloadSnapshot[name] = loader
+end
+
+local protectedZipName = "slotbound-native-protected.zip"
+local bootStarted = false
+
+love.boot = function ()
+	if bootStarted then
+		fail("protected bootstrap was already started")
+	end
+
+	bootStarted = true
+
+	require("love.filesystem")
+
+	local fs = love.filesystem
+
+	if not fs or not fs.init or not fs.setFused or not fs.isFused or not fs.setSymlinksEnabled or not fs.setIdentity or not fs.newFileData or not fs.getInfo or not fs.read or not fs.load then
+		fail("required filesystem support is unavailable")
+	end
+
+	fs.init(exePath)
+	fs.setFused(true)
+	fs.setSymlinksEnabled(false)
+
+	if not fs.isFused() then
+		fail("native release mode is unavailable")
+	end
+
+	fs.setIdentity("slotbound", true)
+	love.setDeprecationOutput(false)
+	love.arg.options.console.set = false
+	love.arg.options.game.set = true
+	love.arg.parseOptions()
+
+	local originals = {}
+
+	for _, name in ipairs({ "read", "getInfo", "getDirectoryItems", "getRealDirectory", "newFileData", "newFile", "lines" }) do
+		originals[name] = fs[name]
+	end
+
+	local function isValidPath(path, allowEmpty)
+		if type(path) ~= "string" or path:find("[\\:%z]") or path:find("[%c]") or path:sub(1, 1) == "/" or path:sub(-1) == "/" or path:find("//", 1, true) or path:sub(1, 1) == "@" then
+			return false
+		end
+
+		if path == "" then
+			return allowEmpty == true
+		end
+
+		for segment in path:gmatch("[^/]+") do
+			if segment == "." or segment == ".." then
+				return false
+			end
+		end
+
+		return true
+	end
+
+	local function isProtectedPath(path)
+		return type(path) == "string" and (path == "src" or path:match("^src[/\\]") or path == "main.lua" or path == "conf.lua" or path == "release.flag" or path == "build_release.flag" or path == "icon.png" or path:sub(1, 1) == "@")
+	end
+
+	-- Note: every existence/size check in the listing calls store.info
+	-- directly (no isProtectedPath gate) -- behavior-verified against the
+	-- original with paths that are in the store but not protected-looking.
+
+	-- Directory listing of a protected path, or {} when not listable.
+	-- (store.list is captured directly here, per the listing: the helper first
+	-- validates the path with isValidPath(path, true).)
+	local function listProtectedOrEmpty(path)
+		if not isValidPath(path, true) then
+			return {}
+		end
+
+		return storeList(path) or {}
+	end
+
+	-- Content helper: wraps store.read (per the listing the edition lock,
+	-- fs.read, fs.lines and shader code all take this string result).
+	local function loadProtectedContent(path)
+		if not isValidPath(path) then
+			fail("invalid protected resource path")
+		end
+
+		local data = storeRead(path)
+
+		if type(data) ~= "string" then
+			fail("untrusted or missing package file: " .. path)
+		end
+
+		return data
+	end
+
+	local function makeProtectedFileData(path)
+		return originals.newFileData(loadProtectedContent(path), path)
+	end
+
+	-- Converts a protected filename argument into FileData; passes any other
+	-- value through unchanged, and fails on protected-looking missing paths.
+	local function toFileDataArg(value)
+		if type(value) ~= "string" then
+			return value
+		end
+
+		if storeInfo(value) ~= nil then
+			return makeProtectedFileData(value)
+		end
+
+		if isProtectedPath(value) then
+			fail("untrusted or missing package resource: " .. value)
+		end
+
+		return value
+	end
+
+	local function toFileDataDeep(value)
+		if type(value) ~= "table" then
+			return toFileDataArg(value)
+		end
+
+		local out = {}
+
+		for k, v in pairs(value) do
+			out[k] = type(v) == "table" and toFileDataDeep(v) or toFileDataArg(v)
+		end
+
+		return out
+	end
+
+	fs.read = function (containerOrName, nameOrSize, size)
+		local container = "string"
+		local path = containerOrName
+		local length = nameOrSize
+
+		if type(nameOrSize) == "string" then
+			length = size
+			path = nameOrSize
+			container = containerOrName
+		end
+
+		if storeInfo(path) == nil then
+			if isProtectedPath(path) then
+				return nil, "Protected file does not exist."
+			end
+
+			return originals.read(containerOrName, nameOrSize, size)
+		end
+
+		if container ~= "string" and container ~= "data" then
+			fail("invalid read container")
+		end
+
+		local data = loadProtectedContent(path)
+
+		if length ~= nil then
+			if type(length) ~= "number" or length ~= math.floor(length) or length < -1 then
+				fail("invalid protected read length")
+			end
+
+			if length >= 0 then
+				data = data:sub(1, length)
+			end
+		end
+
+		if container == "data" then
+			return originals.newFileData(data, path), #data
+		end
+
+		return data, #data
+	end
+
+	fs.getInfo = function (path, filter, target)
+		local savedFilter = filter
+		local savedTarget = target
+
+		if type(filter) == "table" then
+			target = filter
+			filter = nil
+		end
+
+		local size = storeInfo(path)
+		local infoType = "file"
+
+		if size == nil and #listProtectedOrEmpty(path) > 0 then
+			size = 0
+			infoType = "directory"
+		end
+
+		if size == nil then
+			if isProtectedPath(path) then
+				return nil
+			end
+
+			return originals.getInfo(path, savedFilter, savedTarget)
+		end
+
+		if filter ~= nil and filter ~= infoType then
+			return nil
+		end
+
+		local info = target or {}
+		info.modtime = 0
+		info.size = size
+		info.type = infoType
+
+		return info
+	end
+
+	fs.getDirectoryItems = function (path)
+		local items = listProtectedOrEmpty(path)
+
+		if isProtectedPath(path) then
+			return items
+		end
+
+		local out = {}
+		local seen = {}
+
+		for _, name in ipairs(items) do
+			seen[name] = true
+			out[#out + 1] = name
+		end
+
+		for _, name in ipairs(originals.getDirectoryItems(path)) do
+			if not seen[name] then
+				seen[name] = true
+				out[#out + 1] = name
+			end
+		end
+
+		return out
+	end
+
+	fs.getRealDirectory = function (path)
+		if storeInfo(path) ~= nil or #listProtectedOrEmpty(path) > 0 then
+			return protectedZipName
+		end
+
+		if isProtectedPath(path) then
+			return nil
+		end
+
+		return originals.getRealDirectory(path)
+	end
+
+	fs.newFileData = function (content, ...)
+		if select("#", ...) == 0 and type(content) == "string" then
+			if storeInfo(content) ~= nil then
+				return makeProtectedFileData(content)
+			end
+
+			if isProtectedPath(content) then
+				fail("untrusted or missing package resource: " .. content)
+			end
+		end
+
+		return originals.newFileData(content, ...)
+	end
+
+	fs.newFile = function (path, ...)
+		if storeInfo(path) ~= nil or isProtectedPath(path) then
+			fail("protected resources require FileData, not a disk File")
+		end
+
+		return originals.newFile(path, ...)
+	end
+
+	fs.lines = function (path)
+		if storeInfo(path) == nil then
+			if isProtectedPath(path) then
+				fail("untrusted or missing package file: " .. path)
+			end
+
+			return originals.lines(path)
+		end
+
+		local content = loadProtectedContent(path)
+		local pos = 1
+
+		return function ()
+			if not content or pos > #content then
+				content = nil
+
+				return nil
+			end
+
+			local newlineAt = content:find("\n", pos, true)
+			local line = content:sub(pos, newlineAt and newlineAt - 1 or #content)
+
+			if newlineAt then
+				pos = newlineAt + 1
+			else
+				pos = #content + 1
+			end
+
+			return (line:gsub("\r$", ""))
+		end
+	end
+
+	fs._verifyProtected = function (path, a, b)
+		return isValidPath(path) and storeVerify(path, a, b) == true
+	end
+
+	local function loadProtectedCode(path)
+		if not isValidPath(path) then
+			fail("invalid protected code path")
+		end
+
+		if storeInfo(path) == nil then
+			fail("untrusted or missing code file: " .. path)
+		end
+
+		local chunk = storeLoad(path)
+
+		if type(chunk) ~= "function" then
+			fail("invalid protected code file: " .. path)
+		end
+
+		return chunk
+	end
+
+	local patchedModules = {}
+
+	local function loadBitmapFontPages(fileData)
+		local dir = fileData:getFilename():match("^(.*[/])") or ""
+		local pages = {}
+		local count = 0
+
+		for line in fileData:getString():gmatch("[^\r\n]+") do
+			if line:match("^%s*page%s") then
+				local id = tonumber(line:match("%f[%w]id=(%d+)"))
+				local file = line:match("%f[%w]file=\"([^\"]+)\"")
+
+				if not id or not file or pages[id + 1] or not storeInfo(dir .. file) then
+					fail("invalid protected bitmap font page")
+				end
+
+				pages[id + 1] = require("love.image").newImageData(makeProtectedFileData(dir .. file))
+				count = count + 1
+			end
+		end
+
+		if count == 0 then
+			fail("missing protected bitmap font pages")
+		end
+
+		for i = 1, count do
+			if not pages[i] then
+				fail("unordered bitmap font pages")
+			end
+		end
+
+		return pages
+	end
+
+	local function isBitmapFontFileData(value)
+		if type(value) ~= "userdata" or not value.typeOf or not value:typeOf("FileData") then
+			return false
+		end
+
+		return value:getFilename():lower():match("%.fnt$") ~= nil
+	end
+
+	-- Wraps a font constructor: when its first argument converts to a bitmap
+	-- font FileData, the second argument becomes the loaded page table.
+	local function wrapFontDataFunction(originalFn)
+		return function (...)
+			local argCount = select("#", ...)
+			local first, second, third = ...
+
+			local converted = toFileDataArg(first)
+
+			if isBitmapFontFileData(converted) then
+				return originalFn(converted, second == nil and loadBitmapFontPages(converted) or toFileDataArg(second), third)
+			end
+
+			if argCount == 0 then
+				return originalFn()
+			end
+
+			return originalFn(converted, select(2, ...))
+		end
+	end
+
+	local function patchModuleFunction(moduleTable, name, useSingle)
+		if type(moduleTable[name]) ~= "function" then
+			return
+		end
+
+		local originalFn = moduleTable[name]
+
+		moduleTable[name] = function (...)
+			if select("#", ...) == 0 then
+				return originalFn()
+			end
+
+			local first = ...
+
+			return originalFn(useSingle and toFileDataArg(first) or toFileDataDeep(first), select(2, ...))
+		end
+	end
+
+	local function patchModule(name, moduleTable)
+		if type(moduleTable) ~= "table" or patchedModules[name] then
+			return
+		end
+
+		patchedModules[name] = true
+
+		if name == "love.image" then
+			patchModuleFunction(moduleTable, "newImageData")
+			patchModuleFunction(moduleTable, "newCompressedData")
+		elseif name == "love.graphics" then
+			for _, fnName in ipairs({ "newImage", "newArrayImage", "newVolumeImage", "newCubeImage" }) do
+				patchModuleFunction(moduleTable, fnName, true)
+			end
+
+			for _, fnName in ipairs({ "newFont", "setNewFont" }) do
+				if type(moduleTable[fnName]) == "function" then
+					moduleTable[fnName] = wrapFontDataFunction(moduleTable[fnName])
+				end
+			end
+
+			patchModuleFunction(moduleTable, "newImageFont")
+
+			if moduleTable.newShader then
+				local originalNewShader = moduleTable.newShader
+
+				moduleTable.newShader = function (codeA, codeB)
+					if type(codeA) == "string" and (storeInfo(codeA) ~= nil or isProtectedPath(codeA)) then
+						codeA = loadProtectedContent(codeA)
+					end
+
+					if type(codeB) == "string" and (storeInfo(codeB) ~= nil or isProtectedPath(codeB)) then
+						codeB = loadProtectedContent(codeB)
+					end
+
+					return originalNewShader(codeA, codeB)
+				end
+			end
+
+			return
+		elseif name == "love.font" then
+			if moduleTable.newRasterizer then
+				moduleTable.newRasterizer = wrapFontDataFunction(moduleTable.newRasterizer)
+			end
+
+			if moduleTable.newBMFontRasterizer then
+				moduleTable.newBMFontRasterizer = wrapFontDataFunction(moduleTable.newBMFontRasterizer)
+			end
+
+			patchModuleFunction(moduleTable, "newTrueTypeRasterizer")
+			patchModuleFunction(moduleTable, "newImageRasterizer")
+		elseif name == "love.sound" then
+			patchModuleFunction(moduleTable, "newDecoder")
+			patchModuleFunction(moduleTable, "newSoundData")
+		elseif name == "love.audio" then
+			patchModuleFunction(moduleTable, "newSource")
+		elseif name == "love.mouse" then
+			if moduleTable.newCursor then
+				local originalNewCursor = moduleTable.newCursor
+
+				moduleTable.newCursor = function (data, ...)
+					local converted = toFileDataArg(data)
+
+					if converted ~= data then
+						data = require("love.image").newImageData(converted)
+					end
+
+					return originalNewCursor(data, ...)
+				end
+			end
+		elseif name == "love.thread" then
+			patchModuleFunction(moduleTable, "newThread")
+		elseif name == "love.video" then
+			if moduleTable.newVideoStream then
+				local originalNewVideoStream = moduleTable.newVideoStream
+
+				moduleTable.newVideoStream = function (stream, ...)
+					if type(stream) == "string" and (storeInfo(stream) ~= nil or isProtectedPath(stream)) then
+						fail("protected video needs a native stream implementation")
+					end
+
+					return originalNewVideoStream(stream, ...)
+				end
+			end
+		end
+	end
+
+	local searchers = package.loaders or package.searchers
+
+	if type(searchers) ~= "table" then
+		fail("Lua module searchers are unavailable")
+	end
+
+	local function protectedModuleLoader(moduleName)
+		if type(moduleName) ~= "string" or moduleName:find("[^%w_%.]") or moduleName:find("..", 1, true) or moduleName:sub(1, 1) == "." or moduleName:sub(-1) == "." then
+			fail("invalid project module name")
+		end
+
+		if not isProjectModuleName(moduleName) and preloadSnapshot[moduleName] then
+			local snapshotLoader = preloadSnapshot[moduleName]
+
+			return function (...)
+				local result = snapshotLoader(...)
+
+				patchModule(moduleName, type(result) == "table" and result or package.loaded[moduleName])
+
+				return result
+			end
+		end
+
+		local basePath = moduleName:gsub("%.", "/")
+
+		for _, candidate in ipairs({ basePath .. ".lua", basePath .. "/init.lua" }) do
+			if storeInfo(candidate) ~= nil then
+				return loadProtectedCode(candidate)
+			end
+		end
+
+		fail("missing protected module: " .. moduleName)
+	end
+
+	for i = #searchers, 1, -1 do
+		searchers[i] = nil
+	end
+
+	searchers[1] = protectedModuleLoader
+
+	for name in pairs(preloadSnapshot) do
+		patchModule(name, package.loaded[name])
+	end
+
+	loadfile = loadProtectedCode
+	fs.load = loadProtectedCode
+
+	dofile = function (path)
+		return loadProtectedCode(path)()
+	end
+
+	fs.getSource = function ()
+		return exePath
+	end
+
+	fs.getSourceBaseDirectory = function ()
+		return secondPath
+	end
+
+	for _, name in ipairs({ "conf.lua", "main.lua", "release.flag" }) do
+		if storeInfo(name) == nil then
+			fail("untrusted or missing package file: " .. name)
+		end
+	end
+
+	local edition = loadProtectedContent("release.flag")
+
+	if edition ~= "demo\n" and edition ~= "semi_demo\n" and edition ~= "full\n" then
+		fail("invalid release edition lock")
+	end
+end
+
+return engineBoot
