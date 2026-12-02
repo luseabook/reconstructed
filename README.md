@@ -1,30 +1,84 @@
-# Slotbound — Reconstructed Source
+# Slotbound
 
-Slotbound（PC 版 v1.0.3/v1.0.4 的移动移植版）游戏逻辑的**重建源码**。
+一款以老虎机为核心机制的 Roguelike 游戏，使用 [LÖVE](https://love2d.org/)（Love2D）引擎与 Lua 开发。玩家通过转动老虎机决定出战单位与行动，在一波波战斗中构筑阵容、收集核心与道具、完成任务，挑战无尽模式与排行榜。
 
-原始发行包（[Slotbound-APK](https://github.com/Yakult00/Slotbound-APK) / [Slotbound-iOS](https://github.com/Yakult00/Slotbound-iOS)）中的 Lua 代码是被剥离了调试信息的 LuaJIT 字节码（stripped + GC64），不含变量名与行号。本仓库是从字节码逐文件反汇编、对照清单手工还原出的功能等价、可读可维护的 Lua 源码。
+## 玩法概览
 
-## 内容
+- **老虎机战斗**：转轮结果决定单位、技能与事件；幸运值与保底机制（`src/game/luck.lua`）影响出率，稀有度、连线与保底线均有独立规则（`src/game/slot.lua`）
+- **单位与技能**：数百个单位能力、敌方技能与 Boss 技能（`src/game/unit_abilities.lua`、`src/game/enemy_skills.lua`、`src/game/bossSkill.lua`、`src/data/skill.lua`），投射物与战场系统驱动实时战斗（`src/game/projectiles.lua`、`src/game/battlefield.lua`、`src/game/combat.lua`）
+- **成长系统**：核心（cores）、觉醒（awakening）、晋升（promotion）、印记（imprint）、命运石（stone）等多条构筑路线
+- **模式与内容**：主线任务（quest）、无尽模式（endless）、成就（achievements）、收藏图鉴（collection）、排行榜（leaderboard / ranking）
+- **教程**：内置分步新手教程状态机（`src/ui/tutorial.lua`）
 
-- 66 个文件，约 67 万行，目录结构与原始游戏一致（`src/...`、`conf.lua` 等）
-- `real_main.lua` — 游戏主逻辑（原为单个 576 函数原型的字节码块，现为约 3.8 万行的单文件）
-- `@bootstrap` — 启动引导块
+## 运行
 
-## 验证标准
+需要 LÖVE 11.5：
 
-每个文件都经过三重验证后才收录：
+```bash
+love .
+```
 
-1. **语法**：项目 LuaJIT（2.1 + GC64）下 `loadfile` 可加载
-2. **常量覆盖**：原字节码中的全部字符串常量在重建源码中逐一存在
-3. **行为对照**：桩环境下驱动原字节码与重建版，调用日志逐行比对一致（个别差异仅为内存地址/pairs 顺序噪声）
+入口与启动流程：
 
-终检阶段另用真实模块做了交叉复测，修复了战场模块中十余处还原缺陷并复测归零。
+- `conf.lua` — 窗口与模块配置
+- `@bootstrap` — 启动引导：完整性校验、运行时补丁与环境准备
+- `real_main.lua` — 游戏主逻辑：主循环（`love.update` / `love.draw`）、输入处理、界面调度与全局状态
 
-## 已知残余
+## 项目结构
 
-- 剥离字节码不携带局部变量名：变量名是按语义重起的；极少数无证据可依的上值命名在源码中以 `-- [?]` 注释标注，不影响行为。
-- 仅在真实显卡/音频设备/FFI 环境下才执行的少数路径无法在桩环境中演练，已在相应位置注明。
+```
+conf.lua                  LÖVE 配置
+@bootstrap                启动引导
+real_main.lua             主逻辑与主循环
+src/
+├─ game/                  玩法系统
+│  ├─ slot.lua            老虎机核心（转轮、连线、保底）
+│  ├─ combat.lua          战斗结算
+│  ├─ battlefield.lua     战场与波次
+│  ├─ unit_abilities.lua  单位能力注册表
+│  ├─ enemy_skills.lua    敌方技能
+│  ├─ bossSkill.lua       Boss 技能
+│  ├─ projectiles.lua     投射物
+│  ├─ awakening.lua       觉醒系统
+│  ├─ endless.lua         无尽模式
+│  ├─ quest.lua           任务系统
+│  ├─ item.lua            道具
+│  ├─ cores.lua           核心系统
+│  ├─ luck.lua            幸运/保底（原生库绑定）
+│  ├─ sim.lua             概率模拟
+│  └─ ...                 成就、晋升、命运石、存档报告等
+├─ data/                  静态数据与定义
+│  ├─ skill.lua           技能定义
+│  ├─ awakening.lua       觉醒数据
+│  ├─ constants.lua       全局常量
+│  ├─ language.lua        多语言文本
+│  ├─ assets.lua          资源清单
+│  └─ ...
+├─ ui/                    界面与渲染
+│  ├─ mainmenu.lua        主菜单
+│  ├─ render.lua/render2.lua  场景渲染
+│  ├─ effects.lua         特效
+│  ├─ flow.lua            界面流程
+│  ├─ controller.lua      手柄/键鼠输入
+│  ├─ collection.lua      收藏图鉴
+│  ├─ ranking.lua         排行榜界面
+│  └─ ...
+├─ audio/                 音频路由与程序化音频合成
+├─ save.lua               存档读写
+├─ leaderboard.lua        排行榜逻辑
+├─ steam_client.lua       Steam 平台接入
+├─ stove_client.lua       Stove 平台接入
+└─ ...                    窗口管理、帧率调度、运行时诊断等支撑模块
+```
 
-## 说明
+## 技术要点
 
-本仓库为逆向工程研究成果，游戏本体版权归原作者 Optima Arch 所有。
+- **多语言**：`src/data/language.lua` 提供多语言文本与回退规则，界面文本全部走本地化查询
+- **程序化音频**：`src/audio/procedural_audio.lua` 以代码合成音效与采样，`device_router.lua` 负责输出设备路由
+- **输入**：统一的控制器层（`src/ui/controller.lua`）抽象键鼠与手柄，支持按键绑定、字形皮肤与设置界面
+- **性能**：帧呈现调度（`src/presentation_pacer.lua`）、CPU 核心数检测（`src/cpu_cores.lua`）与运行时诊断/看门狗（`src/runtime_diagnostics.lua`）
+- **存档**：`src/save.lua` 与 `src/game/run_save.lua` 管理档案与单局进度，支持版本迁移
+
+## 版权
+
+游戏本体版权归原作者 Optima Arch 所有。
